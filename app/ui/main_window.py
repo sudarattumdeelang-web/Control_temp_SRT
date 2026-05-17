@@ -69,6 +69,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.log_file = None
         self._log_date = None  # YYYY-MM-DD currently being written
+        self._last_temp_log_second = None
 
         # Graph data buffer (absolute Unix timestamps)
         self.data = deque()
@@ -531,6 +532,17 @@ class MainWindow(QtWidgets.QMainWindow):
             f"offset {old_off:+.2f}->{new_off:+.2f}"
         )
 
+    def log_temperature_sample(self, timestamp: float, temp_adj: float):
+        current_second = int(timestamp)
+        if self._last_temp_log_second == current_second:
+            return
+
+        self._last_temp_log_second = current_second
+        self._log_text(
+            f"{datetime.fromtimestamp(timestamp).strftime('%Y-%m-%d %H:%M:%S')} "
+            f"{temp_adj:.1f} C"
+        )
+
     # ------------------------------------------------------------------
     # Connection status
     # ------------------------------------------------------------------
@@ -590,11 +602,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.lbl_temp.setText(f"{temp_adj:.1f} °C")
 
-        # Persist every sample to the daily text log
-        self._log_text(
-            f"{datetime.fromtimestamp(now_ts).strftime('%Y-%m-%d %H:%M:%S')} "
-            f"{temp_adj:.1f} C"
-        )
+        # WAGO still updates about every 0.2s; normal temp log is once per second.
+        self.log_temperature_sample(now_ts, temp_adj)
 
         # If manual EMG is locked, just log data — do not run auto logic
         if self.emg_manual_lock:
