@@ -36,6 +36,10 @@ class MainWindow(QtWidgets.QMainWindow):
     full_reset_signal = QtCore.pyqtSignal()
 
     PAGE_WIDTH_SEC = 3600.0  # 1 hour per page (epoch-aligned)
+    # Fail-safe: if the WAGO is connected but no valid temperature has arrived
+    # for this many seconds (TC broken/unplugged or stuck), treat it as a
+    # sensor fault and run the emergency sequence. Tunable.
+    SENSOR_STALE_SECS = 3.0
 
     # ------------------------------------------------------------------
     # Construction
@@ -51,6 +55,12 @@ class MainWindow(QtWidgets.QMainWindow):
         # Runtime state
         self.emergency_state = 0
         self.over_temp_active = False
+        # Sensor (TC) fault state
+        self.sensor_fault_active = False       # reader currently reports open-circuit
+        self._fault_emergency_active = False   # a TC fault triggered the emergency seq
+        self._last_valid_temp_ts = time.time() # last time a valid temperature arrived
+        self._temp_label_faulted = False       # temp label currently shows "TC FAULT"
+        self.sensor_watchdog = None
         self.last_admin_user = None
         self.admin_session_user = None
         self.emergency_unlocked = False
@@ -113,7 +123,14 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self.wago_thread.new_temp.connect(self.handle_new_temp)
         self.wago_thread.connection_status.connect(self.update_connection_status)
+        self.wago_thread.sensor_fault.connect(self.handle_sensor_fault)
         self.wago_thread.start()
+
+        # Watchdog: periodically check whether valid temperatures have gone
+        # stale while the PLC is still connected (TC broken / out-of-range).
+        self.sensor_watchdog = QtCore.QTimer(self)
+        self.sensor_watchdog.timeout.connect(self._check_sensor_watchdog)
+        self.sensor_watchdog.start(1000)
 
         self.relay_thread = ArduinoRelay(port=self.active_relay_port, baud=115200)
         self.relay_thread.connection_status.connect(self.update_relay_status)
@@ -576,7 +593,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
     @QtCore.pyqtSlot(bool)
     def update_connection_status(self, connected):
+        was_connected = getattr(self, "_wago_connected", False)
         self._wago_connected = connected
+        if connected and not was_connected:
+            # Fresh grace period on (re)connect so the watchdog does not trip
+            # before the first reading arrives.
+            self._last_valid_temp_ts = time.time()
         if not connected:
             self.lbl_temp.setText("No Signal")
             # Flip status to OFFLINE only when no alarm is currently displayed
@@ -598,12 +620,26 @@ class MainWindow(QtWidgets.QMainWindow):
     @QtCore.pyqtSlot(float)
     def handle_new_temp(self, temp_raw: float):
         now_ts = time.time()
+        self._last_valid_temp_ts = now_ts  # valid reading -> not stale
         temp_adj = temp_raw + self.temp_offset
 
         self.lbl_temp.setText(f"{temp_adj:.1f} °C")
+        if self._temp_label_faulted:
+            # A valid reading arrived after a fault display -> restore normal color
+            self._temp_label_faulted = False
+            self.lbl_temp.setStyleSheet("color: #1D4ED8; font-size: 72pt; font-weight: 800;")
 
         # WAGO still updates about every 0.2s; normal temp log is once per second.
         self.log_temperature_sample(now_ts, temp_adj)
+
+        # If a TC fault tripped the emergency, a valid reading means recovery.
+        # Drive recovery here (not the normal over/under logic) so the fault
+        # flag is cleared consistently and we don't leave it stuck.
+        if self._fault_emergency_active:
+            self._recover_sensor_fault_if_active()
+            self._append_graph_data(now_ts, temp_adj)
+            self.update_graph()
+            return
 
         # If manual EMG is locked, just log data — do not run auto logic
         if self.emg_manual_lock:
@@ -619,34 +655,26 @@ class MainWindow(QtWidgets.QMainWindow):
         self._append_graph_data(now_ts, temp_adj)
         self.update_graph()
 
-    def _on_over_temp(self, temp_raw: float, temp_adj: float):
-        if self.over_temp_active:
-            return
-
-        self.over_temp_active = True
-        self.lbl_status.setText("OVER TEMPERATURE")
-        self.lbl_status.setStyleSheet("color: #DC2626; font-weight: bold; font-size: 36pt;")
-        self.log_overtemp_event(temp_raw, temp_adj)
-
-        # Start status flashing (orange warning)
+    def _start_status_flash(self):
+        """Start the orange status-label flashing (no-op if already running)."""
         if not self.status_flash_timer or not self.status_flash_timer.isActive():
             self.status_flash_state = False
             self.status_flash_timer = QtCore.QTimer()
             self.status_flash_timer.timeout.connect(self._flash_status_label)
             self.status_flash_timer.start(250)
 
-        # Trigger emergency sequence (only once per over-temp event)
-        if self.buzzer_triggered:
-            return
+    def _start_emergency_sequence(self, log_msg: str):
+        """Shared 'buzzer 10s -> relay ON' trigger used by both the
+        over-temperature path and the sensor-fault (TC broken) path.
 
+        Sets the emergency flags, sends 'R' to the Arduino, logs the reason and
+        starts the 10s UI countdown. The caller owns its own re-entry guard
+        (over_temp_active / _fault_emergency_active) and sets the status label
+        text + flashing before calling this."""
         self.buzzer_triggered = True
         self.emergency_state = 1
         self.manual_relay_active = False  # Will be True after 10s
 
-        log_msg = (
-            f"AUTO EMERGENCY temp={temp_adj:.1f} C "
-            f"threshold={self.over_temp_threshold:.1f} C buzzer 10s then relay ON"
-        )
         self._log_text(f"{self._now_log_prefix()} {log_msg}")
         print(log_msg)
 
@@ -659,6 +687,28 @@ class MainWindow(QtWidgets.QMainWindow):
         self.auto_countdown_timer = QtCore.QTimer()
         self.auto_countdown_timer.timeout.connect(self._auto_countdown_tick)
         self.auto_countdown_timer.start(1000)
+
+    def _on_over_temp(self, temp_raw: float, temp_adj: float):
+        if self.over_temp_active:
+            return
+
+        self.over_temp_active = True
+        self.lbl_status.setText("OVER TEMPERATURE")
+        self.lbl_status.setStyleSheet("color: #DC2626; font-weight: bold; font-size: 36pt;")
+        self.log_overtemp_event(temp_raw, temp_adj)
+
+        # Start status flashing (orange warning)
+        self._start_status_flash()
+
+        # Trigger emergency sequence (only once per over-temp event)
+        if self.buzzer_triggered:
+            return
+
+        log_msg = (
+            f"AUTO EMERGENCY temp={temp_adj:.1f} C "
+            f"threshold={self.over_temp_threshold:.1f} C buzzer 10s then relay ON"
+        )
+        self._start_emergency_sequence(log_msg)
 
     def _on_under_temp(self, temp_adj: float):
         if self.relay_delay_active and self.buzzer_triggered and not self.manual_relay_active:
@@ -712,6 +762,88 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.status_flash_timer.stop()
                 self.status_flash_timer = None
             print("[Auto Emergency] Relay activated by Arduino after 10-second buzzer")
+
+    # ------------------------------------------------------------------
+    # Sensor (TC) fault handling — fail-safe for broken / unplugged TC
+    # ------------------------------------------------------------------
+    @QtCore.pyqtSlot(bool)
+    def handle_sensor_fault(self, is_fault: bool):
+        """Reader reports an open-circuit reading (TC broken/unplugged) or that
+        a healthy reading has resumed. This only updates the display — the
+        actual relay trip is decided by the watchdog (so a brief spike that
+        recovers within SENSOR_STALE_SECS does not trip the machine)."""
+        self.sensor_fault_active = is_fault
+        if is_fault and not self._fault_emergency_active:
+            # Replace the frozen number with a clear fault indicator
+            self.lbl_temp.setText("TC FAULT")
+            self.lbl_temp.setStyleSheet("color: #DC2626; font-size: 72pt; font-weight: 800;")
+            self._temp_label_faulted = True
+
+    def _check_sensor_watchdog(self):
+        """Runs once per second. Trips the emergency sequence when the PLC is
+        connected but no valid temperature has arrived for SENSOR_STALE_SECS.
+
+        Gated on _wago_connected so a full comms loss shows OFFLINE only and
+        does NOT trip the relay (by design)."""
+        if not self._wago_connected:
+            return
+        if self.emg_manual_lock:
+            return
+        # Watchdog only TRIPS on staleness. Recovery (valid data resumed) is
+        # driven by handle_new_temp so the fault flag clears consistently.
+        if (time.time() - self._last_valid_temp_ts) > self.SENSOR_STALE_SECS:
+            self._enter_sensor_fault()
+
+    def _enter_sensor_fault(self):
+        """Treat 'no valid temperature' as a danger state and run the same
+        buzzer-10s -> relay sequence as an over-temperature event."""
+        if self._fault_emergency_active:
+            return
+
+        self._fault_emergency_active = True
+        self.lbl_temp.setText("TC FAULT")
+        self.lbl_temp.setStyleSheet("color: #DC2626; font-size: 72pt; font-weight: 800;")
+        self._temp_label_faulted = True
+        self.lbl_status.setText("SENSOR FAULT")
+        self.lbl_status.setStyleSheet("color: #DC2626; font-weight: bold; font-size: 36pt;")
+        self._start_status_flash()
+
+        log_msg = (
+            f"SENSOR FAULT (TC open circuit / no valid reading > "
+            f"{self.SENSOR_STALE_SECS:.0f}s) buzzer 10s then relay ON"
+        )
+        self._start_emergency_sequence(log_msg)
+
+    def _recover_sensor_fault_if_active(self):
+        """Valid temperatures have resumed. If a TC fault was tripped and we are
+        still inside the 10s buzzer window, auto-cancel (mirrors _on_under_temp).
+        If the relay has already latched, leave it — only Reset clears it."""
+        if not self._fault_emergency_active:
+            return
+
+        if self.relay_delay_active and self.buzzer_triggered and not self.manual_relay_active:
+            print("[Auto Cancel] TC reading restored during countdown -> Cancel emergency")
+            self._log_text(
+                f"{self._now_log_prefix()} SENSOR FAULT cleared during countdown - auto cancel"
+            )
+            self.full_reset_signal.emit()
+
+            if getattr(self, 'auto_countdown_timer', None) and self.auto_countdown_timer.isActive():
+                self.auto_countdown_timer.stop()
+                self.auto_countdown_timer = None
+            if self.status_flash_timer and self.status_flash_timer.isActive():
+                self.status_flash_timer.stop()
+                self.status_flash_timer = None
+
+            self._fault_emergency_active = False
+            self.buzzer_triggered = False
+            self.emergency_state = 0
+            self.relay_delay_active = False
+            self.over_temp_active = False
+
+            self.lbl_status.setText("NORMAL")
+            self.lbl_status.setStyleSheet("color: #16A34A; font-weight: bold; font-size: 50pt;")
+        # else: relay latched — wait for admin Reset (handled by reset_system)
 
     # ------------------------------------------------------------------
     # Graph buffer + display
@@ -806,10 +938,14 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _update_threshold_line(self):
         """Refresh the dashed threshold line + label on the graph. Safe to
-        call even when self.data is empty — only touches threshold artists."""
-        self.threshold_line.set_data([0, 750], [self.over_temp_threshold] * 2)
+        call even when self.data is empty — only touches threshold artists.
+
+        The line spans the full x-axis (0 .. PAGE_WIDTH_SEC) so it reaches the
+        right edge, and its y tracks the current over-temp threshold."""
+        x_end = self.PAGE_WIDTH_SEC
+        self.threshold_line.set_data([0, x_end], [self.over_temp_threshold] * 2)
         self.th_label.set_text(self._threshold_label_text())
-        self.th_label.set_position((750, self.over_temp_threshold))
+        self.th_label.set_position((x_end, self.over_temp_threshold))
         self.canvas.draw_idle()
 
     def _threshold_label_text(self) -> str:
@@ -1083,6 +1219,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.over_temp_active = False
         self.buzzer_triggered = False
         self.relay_delay_active = False
+        self._fault_emergency_active = False
+        self.sensor_fault_active = False
+        # Give the watchdog a fresh grace period so it doesn't immediately
+        # re-trip if the TC is still being reconnected.
+        self._last_valid_temp_ts = time.time()
 
         self.lbl_status.setText("NORMAL")
         self.lbl_status.setStyleSheet("color: #16A34A; font-weight: bold; font-size: 50pt;")
@@ -1269,6 +1410,9 @@ class MainWindow(QtWidgets.QMainWindow):
             if not self._apply_auto_open_runtime(True):
                 event.ignore()
                 return
+
+        if self.sensor_watchdog is not None:
+            self.sensor_watchdog.stop()
 
         if self.wago_thread is not None:
             self.wago_thread.stop()

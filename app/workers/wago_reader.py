@@ -12,6 +12,9 @@ except ImportError:
 class WagoReader(QtCore.QThread):
     new_temp = QtCore.pyqtSignal(float)
     connection_status = QtCore.pyqtSignal(bool)
+    # True  = open circuit / out-of-range reading (TC broken/unplugged)
+    # False = healthy reading resumed
+    sensor_fault = QtCore.pyqtSignal(bool)
 
     def __init__(self, wago_ip, temp_address):
         super().__init__()
@@ -19,6 +22,7 @@ class WagoReader(QtCore.QThread):
         self.temp_address = temp_address
         self.running = True
         self.client = None
+        self._fault_emitted = False  # last sensor_fault state we emitted
 
     def connect_wago(self):
         try:
@@ -49,8 +53,16 @@ class WagoReader(QtCore.QThread):
                     if not rr.isError():
                         raw_val = rr.registers[0]
                         if raw_val > 30000:
-                            pass  # open circuit / spike — ignore
+                            # Open circuit / out-of-range (TC broken or unplugged).
+                            # Do NOT emit new_temp — instead flag a sensor fault so
+                            # the UI can treat "no valid reading" as a danger state.
+                            if not self._fault_emitted:
+                                self._fault_emitted = True
+                                self.sensor_fault.emit(True)
                         else:
+                            if self._fault_emitted:
+                                self._fault_emitted = False
+                                self.sensor_fault.emit(False)
                             real_temp = raw_val / 10.0
                             self.new_temp.emit(real_temp)
                     else:

@@ -44,8 +44,8 @@ static const uint32_t BUZZER_DURATION_MS = 30000;  // 'b' standalone auto-off
 // =====================================================
 // Relay control (Jumper H: HIGH = Relay Energized = ON)
 // =====================================================
-inline void relayON()  { digitalWrite(RELAY_PIN, HIGH); }
-inline void relayOFF() { digitalWrite(RELAY_PIN, LOW);  }
+inline void relayON()  { digitalWrite(RELAY_PIN, LOW); }
+inline void relayOFF() { digitalWrite(RELAY_PIN, HIGH);  }
 
 // =====================================================
 // Buzzer control
