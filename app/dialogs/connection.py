@@ -16,6 +16,7 @@ class ConnectionSetupDialog(QtWidgets.QDialog):
         current_port: str,
         auto_open_enabled: bool = False,
         auto_open_target_path: str = "",
+        monitor_btn=None,
         emg_btn=None,
         reset_btn=None,
         parent=None,
@@ -32,7 +33,7 @@ class ConnectionSetupDialog(QtWidgets.QDialog):
         self.auto_open_target_path = auto_open_target_path
 
         # Borrowed from the main window — must reparent back before close
-        self._borrowed = tuple(b for b in (emg_btn, reset_btn) if b is not None)
+        self._borrowed = tuple(b for b in (monitor_btn, emg_btn, reset_btn) if b is not None)
 
         layout = QtWidgets.QVBoxLayout(self)
 
@@ -108,11 +109,19 @@ class ConnectionSetupDialog(QtWidgets.QDialog):
         self.lbl_error.setWordWrap(True)
         layout.addWidget(self.lbl_error)
 
+        # Monitoring section — Start/Stop Monitoring button borrowed from MainWindow
+        if monitor_btn is not None:
+            mon_box = QtWidgets.QGroupBox("Monitoring")
+            mon_layout = QtWidgets.QVBoxLayout(mon_box)
+            mon_layout.addWidget(monitor_btn)
+            layout.addWidget(mon_box)
+
         # Emergency Controls section — buttons borrowed from MainWindow
-        if self._borrowed:
+        emg_reset = tuple(b for b in (emg_btn, reset_btn) if b is not None)
+        if emg_reset:
             emg_box = QtWidgets.QGroupBox("Emergency Controls")
             emg_layout = QtWidgets.QVBoxLayout(emg_box)
-            for btn in self._borrowed:
+            for btn in emg_reset:
                 emg_layout.addWidget(btn)
             layout.addWidget(emg_box)
 

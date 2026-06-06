@@ -61,6 +61,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._last_valid_temp_ts = time.time() # last time a valid temperature arrived
         self._temp_label_faulted = False       # temp label currently shows "TC FAULT"
         self.sensor_watchdog = None
+        # Protection is DISARMED until the operator presses "Start Monitoring".
+        # While disarmed the app never trips the relay (over-temp / TC-fault) —
+        # this prevents nuisance trips during installation / configuration.
+        self._monitoring_armed = False
         self.last_admin_user = None
         self.admin_session_user = None
         self.emergency_unlocked = False
@@ -318,13 +322,13 @@ class MainWindow(QtWidgets.QMainWindow):
         status_box = QtWidgets.QGroupBox("Status")
         status_layout = QtWidgets.QVBoxLayout(status_box)
 
-        self.lbl_status = QtWidgets.QLabel("OFFLINE")
+        self.lbl_status = QtWidgets.QLabel("STANDBY")
         f_st = QtGui.QFont()
         f_st.setPointSize(50)
         f_st.setBold(True)
         self.lbl_status.setFont(f_st)
         self.lbl_status.setAlignment(QtCore.Qt.AlignCenter)
-        self.lbl_status.setStyleSheet("color: #DC2626; font-weight: bold;")
+        self.lbl_status.setStyleSheet("color: #6B7280; font-weight: bold;")
         status_layout.addWidget(self.lbl_status)
 
         self.lbl_threshold = QtWidgets.QLabel(f"Over Temp Threshold: {self.over_temp_threshold:.1f} °C")
@@ -352,6 +356,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_admin_session.setAlignment(QtCore.Qt.AlignCenter)
         self.lbl_admin_session.setStyleSheet("font-size: 9pt; color: #6B7280;")
 
+        self.btn_monitor = QtWidgets.QPushButton("▶ Start Monitoring")
         self.btn_cfg_connection = QtWidgets.QPushButton("Edit Connection Settings")
         self.btn_cfg_over = QtWidgets.QPushButton("Config Over Temp")
         self.btn_cfg_offset = QtWidgets.QPushButton("Config Offset")
@@ -361,6 +366,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_open_log = QtWidgets.QPushButton("Open Log Folder")
 
         for b in (
+            self.btn_monitor,
             self.btn_cfg_connection,
             self.btn_cfg_over,
             self.btn_cfg_offset,
@@ -384,13 +390,15 @@ class MainWindow(QtWidgets.QMainWindow):
         right_layout.addWidget(self.btn_cfg_logpath)
         right_layout.addWidget(self.btn_open_log)
         right_layout.addStretch()
-        # btn_emg_toggle and btn_reset are intentionally NOT added here.
-        # They live in MainWindow as orphan widgets and are reparented into
+        # btn_monitor, btn_emg_toggle and btn_reset are intentionally NOT added
+        # here. They live in MainWindow as orphan widgets and are reparented into
         # the Connection Settings dialog while it is open (see open_connection_settings
         # and ConnectionSetupDialog.done).
+        self.btn_monitor.hide()
         self.btn_emg_toggle.hide()
         self.btn_reset.hide()
 
+        self.btn_monitor.clicked.connect(self.toggle_monitoring)
         self.btn_admin_login.clicked.connect(self._handle_admin_button_click)
         self.btn_cfg_connection.clicked.connect(self.open_connection_settings)
         self.btn_cfg_over.clicked.connect(self.open_overtemp_config)
@@ -402,6 +410,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._apply_admin_state(False)
         self._apply_emergency_state()
+        self._refresh_monitor_button()
         return right_box
 
     def _apply_admin_state(self, logged_in: bool):
@@ -440,6 +449,94 @@ class MainWindow(QtWidgets.QMainWindow):
                 btn.setEnabled(False)
                 btn.setStyleSheet("")
                 btn.setToolTip("Admin login required")
+
+    # ------------------------------------------------------------------
+    # Monitoring arm / disarm (Start/Stop Monitoring)
+    # ------------------------------------------------------------------
+    def _refresh_monitor_button(self):
+        """Update the Start/Stop Monitoring button text + colour from armed state."""
+        if self._monitoring_armed:
+            self.btn_monitor.setText("■ Stop Monitoring")
+            self.btn_monitor.setStyleSheet(
+                "background-color: #DC2626; color: white; font-weight: bold; "
+                "border: none; border-radius: 6px;"
+            )
+            self.btn_monitor.setToolTip("Monitoring active — click to stop (admin)")
+        else:
+            self.btn_monitor.setText("▶ Start Monitoring")
+            self.btn_monitor.setStyleSheet(
+                "background-color: #16A34A; color: white; font-weight: bold; "
+                "border: none; border-radius: 6px;"
+            )
+            self.btn_monitor.setToolTip("Protection is OFF — click to start monitoring")
+
+    def _show_standby(self):
+        """Show a calm STANDBY status (used while protection is disarmed)."""
+        if self._temp_label_faulted:
+            self._temp_label_faulted = False
+            self.lbl_temp.setStyleSheet("color: #1D4ED8; font-size: 72pt; font-weight: 800;")
+        self.lbl_status.setText("STANDBY")
+        self.lbl_status.setStyleSheet("color: #6B7280; font-weight: bold; font-size: 50pt;")
+
+    def toggle_monitoring(self):
+        if self._monitoring_armed:
+            self._disarm_monitoring()
+        else:
+            self._arm_monitoring()
+
+    def _arm_monitoring(self):
+        """Arm protection. Only allowed when the WAGO is connected and a valid
+        temperature is currently flowing, so we never arm straight into a fault."""
+        healthy = (
+            self._wago_connected
+            and not self.sensor_fault_active
+            and (time.time() - self._last_valid_temp_ts) <= self.SENSOR_STALE_SECS
+        )
+        if not healthy:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Start Monitoring",
+                "ยังไม่มีค่าอุณหภูมิที่ถูกต้องจาก WAGO\n"
+                "ตรวจสอบการเชื่อมต่อ PLC และสาย TC ให้พร้อมก่อนเริ่มเฝ้าระวัง",
+            )
+            return
+
+        self._monitoring_armed = True
+        self._last_valid_temp_ts = time.time()  # fresh grace period
+        self._log_text(f"{self._now_log_prefix()} MONITORING ARMED")
+        self._refresh_monitor_button()
+        self.lbl_status.setText("NORMAL")
+        self.lbl_status.setStyleSheet("color: #16A34A; font-weight: bold; font-size: 50pt;")
+
+    def _disarm_monitoring(self):
+        """Disarm protection (admin-gated). Refused while an emergency is active
+        so the operator must Reset first."""
+        if not self.admin_session_user:
+            QtWidgets.QMessageBox.warning(
+                self, "Stop Monitoring", "ต้อง admin login ก่อนหยุดเฝ้าระวัง"
+            )
+            return
+        if self.buzzer_triggered or self.manual_relay_active or self._fault_emergency_active:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Stop Monitoring",
+                "มีภาวะฉุกเฉินค้างอยู่ — กด Reset ก่อนจึงจะหยุดเฝ้าระวังได้",
+            )
+            return
+        reply = QtWidgets.QMessageBox.question(
+            self,
+            "Stop Monitoring",
+            "หยุดเฝ้าระวัง?\nเครื่องจะไม่ถูกป้องกัน over-temp / TC fault อีกต่อไป",
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            QtWidgets.QMessageBox.No,
+        )
+        if reply != QtWidgets.QMessageBox.Yes:
+            return
+
+        self._monitoring_armed = False
+        self._log_text(f"{self._now_log_prefix()} MONITORING DISARMED")
+        self._refresh_monitor_button()
+        self._show_standby()
 
     def _build_graph_box(self) -> QtWidgets.QGroupBox:
         graph_box = QtWidgets.QGroupBox("Temperature Trend (Real-time, Paged)")
@@ -647,6 +744,13 @@ class MainWindow(QtWidgets.QMainWindow):
             self.update_graph()
             return
 
+        # Protection disarmed -> show STANDBY, never run auto over-temp / trip logic
+        if not self._monitoring_armed:
+            self._show_standby()
+            self._append_graph_data(now_ts, temp_adj)
+            self.update_graph()
+            return
+
         if temp_adj >= self.over_temp_threshold:
             self._on_over_temp(temp_raw, temp_adj)
         else:
@@ -671,6 +775,9 @@ class MainWindow(QtWidgets.QMainWindow):
         starts the 10s UI countdown. The caller owns its own re-entry guard
         (over_temp_active / _fault_emergency_active) and sets the status label
         text + flashing before calling this."""
+        # Defense-in-depth: never drive the relay while protection is disarmed.
+        if not self._monitoring_armed:
+            return
         self.buzzer_triggered = True
         self.emergency_state = 1
         self.manual_relay_active = False  # Will be True after 10s
@@ -773,7 +880,17 @@ class MainWindow(QtWidgets.QMainWindow):
         actual relay trip is decided by the watchdog (so a brief spike that
         recovers within SENSOR_STALE_SECS does not trip the machine)."""
         self.sensor_fault_active = is_fault
-        if is_fault and not self._fault_emergency_active:
+        if not is_fault:
+            return
+        if not self._monitoring_armed:
+            # During setup/standby show a calm indicator, NOT a red alarm
+            self.lbl_temp.setText("No TC")
+            self.lbl_temp.setStyleSheet("color: #6B7280; font-size: 72pt; font-weight: 800;")
+            self._temp_label_faulted = True  # a valid reading later restores blue
+            self.lbl_status.setText("STANDBY")
+            self.lbl_status.setStyleSheet("color: #6B7280; font-weight: bold; font-size: 50pt;")
+            return
+        if not self._fault_emergency_active:
             # Replace the frozen number with a clear fault indicator
             self.lbl_temp.setText("TC FAULT")
             self.lbl_temp.setStyleSheet("color: #DC2626; font-size: 72pt; font-weight: 800;")
@@ -785,6 +902,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         Gated on _wago_connected so a full comms loss shows OFFLINE only and
         does NOT trip the relay (by design)."""
+        if not self._monitoring_armed:
+            return  # protection disarmed -> never trip (e.g. during setup)
         if not self._wago_connected:
             return
         if self.emg_manual_lock:
@@ -1264,7 +1383,10 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self.ensure_config_login():
             return
 
-        # Make EMG/Reset visible inside the dialog (they're hidden in the main window)
+        # Make Start Monitoring + EMG/Reset visible inside the dialog
+        # (they're hidden orphan widgets in the main window)
+        self._refresh_monitor_button()
+        self.btn_monitor.show()
         self.btn_emg_toggle.show()
         self.btn_reset.show()
         dlg = ConnectionSetupDialog(
@@ -1273,6 +1395,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.relay_port,
             auto_open_enabled=self.auto_open_enabled,
             auto_open_target_path=str(auto_open.target_exe_path()),
+            monitor_btn=self.btn_monitor,
             emg_btn=self.btn_emg_toggle,
             reset_btn=self.btn_reset,
             parent=self,
