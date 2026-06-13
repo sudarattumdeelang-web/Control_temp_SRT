@@ -34,12 +34,28 @@
 
 // -------- Pins
 static const uint8_t RELAY_PIN           = 4;   // IN of relay module
-static const uint8_t BUZZER_MODULE_PIN   = 9;   // 3-wire buzzer module I/O (Active LOW)
+static const uint8_t BUZZER_MODULE_PIN   = 9;   // 3-wire buzzer module (Active LOW)
 static const uint8_t BUZZER_2WIRE_PIN    = 8;   // 2-wire buzzer transistor drive (Active HIGH)
+
+static const uint8_t LED_RED_PIN         = 5;   // Red LED    — Emergency / Stop
+static const uint8_t LED_YELLOW_PIN      = 6;   // Yellow LED — Warning (blink during EMG 10s)
+static const uint8_t LED_GREEN_PIN       = 7;   // Green LED  — Normal operation
 
 // -------- Timing
 static const uint32_t EMG_BUZZER_MS      = 10000;  // 10 s buzzer before relay latch
 static const uint32_t BUZZER_DURATION_MS = 30000;  // 'b' standalone auto-off
+static const uint32_t YELLOW_BLINK_MS    = 500;    // Yellow LED blink interval during warning
+
+// =====================================================
+// LED warning helpers
+// =====================================================
+inline void ledRed(bool on)    { digitalWrite(LED_RED_PIN,    on ? HIGH : LOW); }
+inline void ledYellow(bool on) { digitalWrite(LED_YELLOW_PIN, on ? HIGH : LOW); }
+inline void ledGreen(bool on)  { digitalWrite(LED_GREEN_PIN,  on ? HIGH : LOW); }
+
+inline void setNormalState()    { ledGreen(true);  ledYellow(false); ledRed(false); }
+inline void setWarningState()   { ledGreen(false); ledYellow(true);  ledRed(false); }
+inline void setEmergencyState() { ledGreen(false); ledYellow(false); ledRed(true);  }
 
 // =====================================================
 // Relay control (Jumper H: HIGH = Relay Energized = ON)
@@ -65,28 +81,33 @@ inline void buzzerOFF() {
 // =====================================================
 // State
 // =====================================================
-bool     emg_active        = false;   // 10 s buzzer countdown in progress
-uint32_t emg_start         = 0;
-bool     latched           = false;   // relay latched ON after EMG sequence
-bool     buzzer_active     = false;   // standalone buzzer 'b' command
-uint32_t buzzer_start_time = 0;
+bool     emg_active         = false;
+uint32_t emg_start          = 0;
+bool     latched            = false;
+bool     buzzer_active      = false;
+uint32_t buzzer_start_time  = 0;
+
+bool     yellow_state       = false;  // for blinking during EMG 10s
+uint32_t yellow_last_toggle = 0;
 
 // =====================================================
 void setup() {
-  pinMode(RELAY_PIN,  OUTPUT);
+  pinMode(RELAY_PIN,         OUTPUT);
   pinMode(BUZZER_MODULE_PIN, OUTPUT);
-  pinMode(BUZZER_2WIRE_PIN, OUTPUT);
+  pinMode(BUZZER_2WIRE_PIN,  OUTPUT);
+  pinMode(LED_RED_PIN,       OUTPUT);
+  pinMode(LED_YELLOW_PIN,    OUTPUT);
+  pinMode(LED_GREEN_PIN,     OUTPUT);
 
-  relayOFF();   // Start safe: relay OFF (machine RUN via NC contact)
+  relayOFF();
   buzzerOFF();
+  setNormalState();   // Green ON at startup
 
-  delay(100);
   Serial.begin(115200);
-  delay(300);
 
   Serial.println("READY");
-  Serial.println("RELAY/BUZZER controller (1-Channel 5V 30A, Active HIGH)");
-  Serial.println("Pins: RELAY=4 (set jumper H)  BUZZER_MODULE=9 (Active LOW)  BUZZER_2WIRE=8 (Active HIGH)");
+  Serial.println("Pins: RELAY=4  BUZZER_MOD=9(ActiveLOW)  BUZZER_2W=8(ActiveHIGH)");
+  Serial.println("      LED_RED=5  LED_YELLOW=6  LED_GREEN=7");
   Serial.println("CMDS: R(emg) H(reset) r(relay-on) f(relay-off) b(buzz) s(buzz-stop)");
 }
 
@@ -94,24 +115,32 @@ void setup() {
 void loop() {
   const uint32_t now = millis();
 
-  // ---- Emergency sequence: buzzer 10s -> relay ON latched ----
+  // ---- Emergency sequence: Yellow blink + buzzer 10s -> relay ON + Red ----
   if (emg_active) {
+    // Blink yellow every 500 ms
+    if (now - yellow_last_toggle >= YELLOW_BLINK_MS) {
+      yellow_state = !yellow_state;
+      ledYellow(yellow_state);
+      yellow_last_toggle = now;
+    }
+
     if (now - emg_start >= EMG_BUZZER_MS) {
-      relayON();          // Stop machine (NC contact opens)
+      relayON();
       delay(200);
       buzzerOFF();
       emg_active = false;
       latched    = true;
+      setEmergencyState();   // Red ON
       Serial.println("EMG_SEQ: MACHINE STOPPED (Relay ON, latched)");
     }
   }
 
-  // Reinforce latch every loop (in case something flips the pin)
+  // Reinforce latch
   if (latched) {
     relayON();
   }
 
-  // ---- Standalone buzzer auto-off (only when not in EMG seq) ----
+  // ---- Standalone buzzer auto-off ----
   if (buzzer_active && !emg_active && buzzer_start_time > 0 &&
       (now - buzzer_start_time >= BUZZER_DURATION_MS)) {
     buzzerOFF();
@@ -126,13 +155,18 @@ void loop() {
     switch (cmd) {
       case 'R':  // Emergency sequence
         if (!emg_active && !latched) {
-          emg_active        = true;
-          emg_start         = now;
-          buzzer_active     = true;
-          buzzer_start_time = now;
+          emg_active         = true;
+          emg_start          = now;
+          buzzer_active      = true;
+          buzzer_start_time  = now;
+          yellow_state       = true;
+          yellow_last_toggle = now;
           buzzerON();
-          relayOFF();   // keep machine running during 10 s warning
-          Serial.println("EMG_SEQ: STARTED (Buzzer 10s -> Relay ON)");
+          relayOFF();
+          ledGreen(false);
+          ledYellow(true);
+          ledRed(false);
+          Serial.println("EMG_SEQ: STARTED (Yellow blink + Buzzer 10s -> Relay ON)");
         } else {
           Serial.println("EMG_SEQ: ignored (already active or latched)");
         }
@@ -145,35 +179,35 @@ void loop() {
         buzzer_active = false;
         relayOFF();
         buzzerOFF();
+        setNormalState();   // Green ON
         Serial.println("RESET: Relay OFF, Buzzer OFF, latch cleared");
         break;
 
-      case 'r':  // Force relay ON (manual test)
+      case 'r':
         relayON();
         Serial.println("TEST: Relay ON (HIGH)");
         break;
 
-      case 'f':  // Force relay OFF (manual test)
+      case 'f':
         relayOFF();
         latched = false;
         Serial.println("TEST: Relay OFF (LOW)");
         break;
 
-      case 'b':  // Buzzer ON (auto-off 30s)
+      case 'b':
         buzzerON();
         buzzer_active     = true;
         buzzer_start_time = now;
         Serial.println("BUZZER: ON (30s)");
         break;
 
-      case 's':  // Buzzer STOP
+      case 's':
         buzzerOFF();
         buzzer_active = false;
         Serial.println("BUZZER: STOP");
         break;
 
       default:
-        // ignore newlines / unknown chars silently
         break;
     }
   }
